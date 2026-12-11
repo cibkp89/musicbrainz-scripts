@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GEMA Work Importer for MusicBrainz
 // @namespace    gema-work-importer
-// @version      0.4.3
+// @version      0.4.4
 // @description  GEMA Repertoiresuche: Artists und Originalverlage per IPI mit MusicBrainz matchen und GEMA-Werk als neues MusicBrainz-Werk anlegen
 // @author       cibkp89
 // @license      MIT
@@ -43,11 +43,39 @@
   const GM_PREFIX = 'gema-work:';
   const MB_PREFIX = 'gema-work-import:';
   const IPI_CACHE_KEY = GM_PREFIX + 'ipi-cache';
-  const IPI_CACHE_MAX = 10;
+  const IPI_CACHE_MAX = 20;
   const MB_MIN_REQUEST_GAP_MS = 1100; // MusicBrainz erlaubt ~1 req/s für unauthentifizierte Nutzung.
 
   function stripText(el) {
     return (el && el.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  const BETEILIGTE_ROW_SELECTOR =
+    'tr[data-selector="ice-anteil-row"], tr[data-selector="beteiligte-row"]';
+
+  // GEMA zeigt bei leeren Feldern "Keine Daten vorhanden" an.
+  function detailValue(el) {
+    if (!el || el.querySelector('ers-no-data-available')) return '';
+    const text = stripText(el);
+    return /^keine daten vorhanden$/i.test(text) ? '' : text;
+  }
+
+  // ICE-Ansicht: Verlage ("vertreten von") werden erst nach Aufklappen des
+  // jeweiligen Urhebers gerendert. Alle zugeklappten Ebenen aufklappen.
+  async function expandNestedBeteiligte(details) {
+    for (let round = 0; round < 5; round++) {
+      const collapsed = [...details.querySelectorAll('tr[data-selector="ice-anteil-row"][data-expanded="false"]')]
+        .map((r) => r.querySelector('[data-is-expandable="true"] > button'))
+        .filter(Boolean);
+      if (!collapsed.length) return;
+      collapsed.forEach((b) => b.click());
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        const stillCollapsed = collapsed.filter((b) => b.closest('tr')?.dataset.expanded === 'false');
+        if (!stillCollapsed.length) break;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
   }
 
   function getResultInfo(row) {
@@ -68,8 +96,13 @@
     if (!details) return { ...info, roles: [], publishers: [], iswc: '', language: '' };
 
     const roles = [];
-    details.querySelectorAll('tr[data-selector="beteiligte-row"]').forEach((r) => {
-      const cells = r.querySelectorAll('td');
+    const seenRoles = new Set();
+    // Neue GEMA-"ICE"-Ansicht (Dez. 2026): Zeilen heißen "ice-anteil-row",
+    // jede Rolle hat eine eigene Zeile und Verlage hängen verschachtelt
+    // ("vertreten von") unter den Urhebern. "beteiligte-row" bleibt als
+    // Fallback für die Legacy-Ansicht.
+    details.querySelectorAll(BETEILIGTE_ROW_SELECTOR).forEach((r) => {
+      const cells = r.querySelectorAll(':scope > td');
       if (cells.length < 3) return;
       const name = stripText(cells[0]);
       const ipi = stripText(cells[1]);
@@ -84,7 +117,13 @@
       // doppelt gesucht.
       roleText.split(',').forEach((part) => {
         const role = part.trim();
-        if (role) roles.push({ role, name, ipi });
+        if (!role) return;
+        // In der ICE-Ansicht taucht derselbe Verlag unter jedem Urheber
+        // erneut auf – Duplikate verwerfen.
+        const key = `${role}|${ipi}|${name}`;
+        if (seenRoles.has(key)) return;
+        seenRoles.add(key);
+        roles.push({ role, name, ipi });
       });
     });
 
@@ -92,23 +131,31 @@
       .filter((r) => /^(Originalverlag|Verlag)$/i.test(r.role))
       .map((r) => ({ name: r.name, ipi: r.ipi, role: r.role }));
 
-    const iswc = stripText(details.querySelector('[data-selector="werkinformation-iswc"]'));
-    const language = stripText(details.querySelector('[data-selector="werkinformation-sprache"]'));
+    const iswc = detailValue(details.querySelector('[data-selector="werkinformation-iswc"]'));
+    const language = detailValue(details.querySelector('[data-selector="werkinformation-sprache"]'));
     return { ...info, roles, publishers, iswc, language };
   }
 
   async function ensureDetailsExpanded(row) {
-    if (getExpandedDetails(row)) return getExpandedDetails(row);
-    const expand = row.querySelector('[data-selector="expansion-collapse-button"]');
-    if (expand) {
-      expand.click();
-      for (let i = 0; i < 40; i++) {
-        await new Promise((r) => setTimeout(r, 100));
-        const details = getExpandedDetails(row);
-        if (details) return details;
+    let details = getExpandedDetails(row);
+    if (!details) {
+      const expand = row.querySelector('[data-selector="expansion-collapse-button"]');
+      if (expand) {
+        expand.click();
+        for (let i = 0; i < 40 && !details; i++) {
+          await new Promise((r) => setTimeout(r, 100));
+          details = getExpandedDetails(row);
+        }
       }
     }
-    return getExpandedDetails(row);
+    if (details) {
+      // Warten, bis die Beteiligten-Tabelle gerendert ist.
+      for (let i = 0; i < 30 && !details.querySelector(BETEILIGTE_ROW_SELECTOR); i++) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      await expandNestedBeteiligte(details);
+    }
+    return details;
   }
 
   // -------------------------------------------------------------------------
@@ -138,7 +185,7 @@
             // MusicBrainz' API-Etikette verlangt einen aussagekräftigen
             // User-Agent (App + Version + Kontakt), sonst landet man
             // schneller auf der Drossel-Liste. Bitte ggf. Kontakt anpassen.
-              'User-Agent': 'gema-work-importer/0.4.3 ( https://github.com/cibkp89/musicbrainz-scripts )',
+              'User-Agent': 'gema-work-importer/0.4.4 ( https://github.com/cibkp89/musicbrainz-scripts )',
           },
           timeout: 10000,
           onload: (r) => {
@@ -206,6 +253,20 @@
     list.push({ type, key, result, ts: Date.now() });
     while (list.length > IPI_CACHE_MAX) list.shift();
     saveIpiCache(list);
+  }
+
+  // Manuelle Auswahl (Kandidat angeklickt oder per Name/MBID gesucht) unter
+  // der GEMA-IPI merken. Ersetzt auch einen gecachten "kein Treffer"
+  // (leere Liste), damit die Person beim nächsten Werk automatisch
+  // zugeordnet wird – ohne neue API-Anfrage.
+  function rememberIpiChoice(type, ipi, choice) {
+    const key = ipiCacheKey(ipi);
+    if (!key || !choice || !choice.id) return;
+    putIpiCacheEntry(type, key, [{
+      id: choice.id,
+      name: choice.name,
+      disambiguation: choice.disambiguation || '',
+    }]);
   }
 
   // In-Flight-Requests pro Typ+IPI bündeln: taucht dieselbe IPI in
@@ -325,6 +386,51 @@
       disambiguation: a.disambiguation || '',
     })) : [];
   }
+
+  // ---------------------------------------------------------------------
+  // Schreibweise des Titels von MusicBrainz übernehmen.
+  // GEMA liefert Titel in Großbuchstaben und mit ausgeschriebenen Umlauten
+  // ("UNTER DER OBERFLAECHE"). Statt Grammatikregeln zu raten, suchen wir
+  // Aufnahmen/Werke der bereits zugeordneten Urheber auf MusicBrainz und
+  // übernehmen deren Schreibweise, wenn der Titel nach Vereinfachung
+  // (klein, ä→ae, ohne Satzzeichen) identisch ist.
+  // ---------------------------------------------------------------------
+  function normTitle(s) {
+    return String(s || '')
+      .toLowerCase()
+      .replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue').replace(/ß/g, 'ss')
+      .normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '');
+  }
+
+  function luceneTitleVariants(title) {
+    const base = String(title || '').toLowerCase().replace(/["\\]/g, ' ').replace(/\s+/g, ' ').trim();
+    const umlaut = base.replace(/ae/g, 'ä').replace(/oe/g, 'ö').replace(/ue/g, 'ü');
+    return [...new Set([base, umlaut])].filter(Boolean);
+  }
+
+  // Genau EINE Anfrage: Aufnahmen mit diesem Titel (egal von wem). Für die
+  // Schreibweise ist der Interpret unerheblich, und das neue Werk existiert
+  // auf MusicBrainz ja noch nicht. (Eine Suche über die Urheber-MBIDs per
+  // arid findet nichts, weil Aufnahmen dem Interpreten zugeordnet sind.)
+  async function findMbTitleCasing(gemaTitle) {
+    const target = normTitle(gemaTitle);
+    if (!target) return null;
+    const query = luceneTitleVariants(gemaTitle).map((v) => `recording:"${v}"`).join(' OR ');
+    const recs = await mbRequestJson(
+      `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(query)}&fmt=json&limit=25`
+    );
+    if (!recs) throw new Error('MusicBrainz nicht erreichbar/ausgelastet');
+    const counts = new Map();
+    ((recs && recs.recordings) || []).forEach((r) => {
+      if (!r.title || normTitle(r.title) !== target) return;
+      counts.set(r.title, (counts.get(r.title) || 0) + 1);
+    });
+    if (!counts.size) return null;
+    const sorted = [...counts.entries()].sort((x, y) => y[1] - x[1]);
+    return { title: sorted[0][0], score: sorted[0][1], alternatives: sorted.slice(1).map(([t]) => t) };
+  }
+
 
   // WICHTIG: Für den Relationship-Editor nicht die öffentliche WS/2-JSON
   // Antwort verwenden. Der MusicBrainz-Frontend-Code selbst holt Entities
@@ -480,6 +586,8 @@
     titleInput.style.cssText = 'padding:.45rem .55rem;border:1px solid #bbb;border-radius:4px;font-size:.95rem;font-weight:400;';
     titleInput.placeholder = 'Werkname';
     titleWrap.appendChild(titleInput);
+    const titleHint = makeEl('div', 'display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;font-size:.76rem;font-weight:400;color:#777;');
+    titleWrap.appendChild(titleHint);
 
     const langWrap = makeEl('label', 'display:flex;flex-direction:column;gap:.25rem;font-size:.82rem;font-weight:600;');
     langWrap.appendChild(makeEl('span', null, 'Lyricsprache'));
@@ -672,6 +780,7 @@
       importRole: GEMA_ROLE_MAP[r.role] || '',
     }));
     const rowRefs = [];
+    const ipiLookups = [];
 
     data.roles.forEach((r, idx) => {
       const tr = makeEl('tr');
@@ -722,6 +831,7 @@
       function select(a) {
         states[idx].selected = a;
         states[idx].status = 'selected';
+        rememberIpiChoice('artist', r.ipi, a);
         render();
       }
 
@@ -752,7 +862,7 @@
       searchInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') search(); });
 
       // IPI automatisch suchen.
-      (async () => {
+      ipiLookups.push((async () => {
         if (!GEMA_ROLE_MAP[r.role]) {
           states[idx].status = 'unmapped';
           render();
@@ -769,7 +879,7 @@
           states[idx].status = 'none';
         }
         render();
-      })();
+      })());
 
       function render() {
         const s = states[idx];
@@ -799,6 +909,64 @@
         ref.roleSelect.style.display = roleMode === 'manual' ? '' : 'none';
       });
     }
+
+    // Schreibweise des Titels: eine Anfrage, automatisch erst NACH der
+    // IPI-Suche (die hat Vorrang in der Warteschlange); bei Fehlschlag
+    // (z. B. "server busy") per Knopf erneut auslösbar.
+    async function suggestTitleCasing(auto) {
+      titleHint.innerHTML = '';
+      titleHint.append(makeEl('span', null, '⏳ suche Schreibweise auf MusicBrainz…'));
+      let result = null;
+      try {
+        result = await findMbTitleCasing(data.title);
+      } catch (e) {
+        console.warn('[GEMA-Import] Titelsuche fehlgeschlagen', e);
+        titleHint.innerHTML = '';
+        titleHint.append(makeEl('span', 'color:#a33;', 'MusicBrainz gerade ausgelastet –'), titleCasingBtn());
+        return;
+      }
+      titleHint.innerHTML = '';
+      if (!result) {
+        titleHint.append(makeEl('span', null, 'Keine passende Schreibweise auf MusicBrainz gefunden – bitte von Hand anpassen.'), titleCasingBtn());
+        return;
+      }
+      const untouched = titleInput.value.trim() === String(data.title || '').trim();
+      if (auto && untouched) {
+        titleInput.value = result.title;
+        titleHint.append(
+          makeEl('span', 'color:#187a18;', `✓ Schreibweise von MusicBrainz übernommen (GEMA: ${data.title})`),
+          undoBtn()
+        );
+      } else {
+        const apply = makeEl('button', 'padding:.15rem .45rem;cursor:pointer;font-size:.76rem;', `„${result.title}“ übernehmen`);
+        apply.type = 'button';
+        apply.onclick = () => { titleInput.value = result.title; suggestTitleCasing(false); };
+        titleHint.append(makeEl('span', null, 'Vorschlag von MusicBrainz:'), apply);
+      }
+      result.alternatives.slice(0, 3).forEach((alt) => {
+        const b = makeEl('button', 'padding:.15rem .45rem;cursor:pointer;font-size:.76rem;', alt);
+        b.type = 'button';
+        b.onclick = () => { titleInput.value = alt; };
+        titleHint.appendChild(b);
+      });
+    }
+
+    function titleCasingBtn() {
+      const b = makeEl('button', 'padding:.15rem .45rem;cursor:pointer;font-size:.76rem;', '🔤 Schreibweise suchen');
+      b.type = 'button';
+      b.onclick = () => suggestTitleCasing(false);
+      return b;
+    }
+
+    function undoBtn() {
+      const b = makeEl('button', 'padding:.15rem .45rem;cursor:pointer;font-size:.76rem;', 'GEMA-Original');
+      b.type = 'button';
+      b.onclick = () => { titleInput.value = data.title || ''; titleHint.innerHTML = ''; titleHint.appendChild(titleCasingBtn()); };
+      return b;
+    }
+
+    titleHint.append(makeEl('span', null, '⏳ Schreibweise wird nach der IPI-Suche gesucht…'));
+    Promise.allSettled(ipiLookups).then(() => suggestTitleCasing(true));
 
     dialog.appendChild(table);
     renderAllRoleRows();
@@ -878,6 +1046,7 @@
       function select(label) {
         state.selected = label;
         state.status = 'selected';
+        rememberIpiChoice('label', state.publisher.ipi, label);
         render();
       }
 
@@ -997,8 +1166,19 @@
         roleMode,
         importPublishers,
         roles: effectiveRoleRows(states, roleMode),
+        // Die Auswahl im Dialog steckt in publisherStates[].selected –
+        // data.publishers selbst hat nie ein mbid, deshalb wurden die
+        // Verlage bisher stillschweigend herausgefiltert. Dasselbe Label
+        // nur einmal übernehmen.
         publishers: importPublishers
-          ? (data.publishers || []).filter((p) => p.mbid)
+          ? publisherStates
+            .filter((st) => st.selected)
+            .filter((st, i, arr) => arr.findIndex((o) => o.selected.id === st.selected.id) === i)
+            .map((st) => ({
+              ...st.publisher,
+              mbid: st.selected.id,
+              mbName: st.selected.name,
+            }))
           : [],
       };
 
